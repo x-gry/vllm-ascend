@@ -141,19 +141,55 @@ class AscendW4A16MXFP4FusedMoEMethod(AscendMoEScheme):
             quant_method=self,
         )
 
-    def process_weights_after_loading(self, layer):
-        layer.w13_weight.data = unpack_uint8_to_fp4_return_float32(layer.w13_weight.data)
-        layer.w13_weight.data = layer.w13_weight.data.transpose(1, 2)
-        layer.w13_weight.data = bf16_nz().cast(layer.w13_weight.data)
-        layer.w13_weight.data = torch_npu.npu_convert_weight_to_int4pack(layer.w13_weight.data).contiguous()
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        """Pack the loaded weights into the NPU inference layout once per load."""
+        if getattr(layer, "_mxfp4_transformed", False):
+            return
 
-        layer.w2_weight.data = unpack_uint8_to_fp4_return_float32(layer.w2_weight.data)
-        layer.w2_weight.data = layer.w2_weight.data.transpose(1, 2)
-        layer.w2_weight.data = bf16_nz().cast(layer.w2_weight.data)
-        layer.w2_weight.data = torch_npu.npu_convert_weight_to_int4pack(layer.w2_weight.data).contiguous()
+        if not hasattr(layer, "_mxfp4_original_shapes"):
+            layer._mxfp4_original_shapes = {
+                name: getattr(layer, name).shape
+                for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale")
+            }
 
-        layer.w13_weight_scale.data = layer.w13_weight_scale.data.transpose(1, 2).contiguous()
-        layer.w2_weight_scale.data = layer.w2_weight_scale.data.transpose(1, 2).contiguous()
+        inference_buffers = getattr(layer, "_mxfp4_inference_buffers", None)
+        processed = {}
+        for weight_name in ("w13_weight", "w2_weight"):
+            scale_name = f"{weight_name}_scale"
+            weight = getattr(layer, weight_name)
+            scale = getattr(layer, scale_name)
+            unpacked = unpack_uint8_to_fp4_return_float32(weight.data).transpose(1, 2)
+            packed = torch_npu.npu_convert_weight_to_int4pack(bf16_nz().cast(unpacked)).contiguous()
+            transposed_scale = scale.data.transpose(1, 2).contiguous()
+            if inference_buffers is not None:
+                # Retain the storage owned by the rollout allocator across refits.
+                packed = inference_buffers[weight_name].copy_(packed)
+                transposed_scale = inference_buffers[scale_name].copy_(transposed_scale)
+            processed[weight_name] = packed
+            processed[scale_name] = transposed_scale
+
+        for name, tensor in processed.items():
+            getattr(layer, name).data = tensor
+        if inference_buffers is not None:
+            del layer._mxfp4_inference_buffers
+        layer._mxfp4_transformed = True
+
+    def restore_weights_for_rl_loading(self, layer: torch.nn.Module) -> None:
+        """Stage fresh checkpoint buffers for a full RL weight reload."""
+        if not getattr(layer, "_mxfp4_transformed", False):
+            return
+
+        # int4pack cannot be reversed into the checkpoint layout. The weight
+        # loader overwrites every local expert in the temporary buffers.
+        inference_buffers = {name: getattr(layer, name).data for name in layer._mxfp4_original_shapes}
+        checkpoint_buffers = {
+            name: torch.zeros(shape, dtype=torch.uint8, device=inference_buffers[name].device)
+            for name, shape in layer._mxfp4_original_shapes.items()
+        }
+        for name, tensor in checkpoint_buffers.items():
+            getattr(layer, name).data = tensor
+        layer._mxfp4_inference_buffers = inference_buffers
+        layer._mxfp4_transformed = False
 
     def apply_gmm1(self, mlp_compute_input: MoEMlpComputeInput):
         layer = mlp_compute_input.layer

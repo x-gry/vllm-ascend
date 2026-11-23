@@ -306,18 +306,26 @@ def using_paged_attention(runtime_shape: int | None, vllm_config: VllmConfig, he
 
 
 def requires_contiguous_pa_kv_cache(layer, vllm_config: VllmConfig, spec: FullAttentionSpec) -> bool:
-    """Require contiguous K/V only for unpadded ordinary Attention layers eligible for PA."""
+    """Use separate contiguous K/V buffers for PA and W4A16's unquantized FIA cache."""
     # Import lazily to avoid a circular dependency with attention_v1.
     from vllm_ascend.attention.attention_v1 import AscendAttentionBackendImpl
 
     impl = getattr(layer, "impl", None)
-    return (
+    eligible = (
         type(impl) is AscendAttentionBackendImpl
         and impl.sliding_window is None
         and getattr(vllm_config.model_config, "runner_type", None) != "pooling"
         and spec.page_size_bytes == spec.real_page_size_bytes
-        and using_paged_attention(None, vllm_config, spec.head_size)
     )
+    if not eligible:
+        return False
+
+    quant_config = getattr(vllm_config, "quant_config", None)
+    quant_description = getattr(quant_config, "quant_description", None) or {}
+    kv_cache_dtype = getattr(getattr(vllm_config, "cache_config", None), "cache_dtype", "auto")
+    if "W4A16_MXFP4" in quant_description.values() and kv_cache_dtype in ("auto", "bfloat16", "float16"):
+        return True
+    return using_paged_attention(None, vllm_config, spec.head_size)
 
 
 def is_dcp_enabled():

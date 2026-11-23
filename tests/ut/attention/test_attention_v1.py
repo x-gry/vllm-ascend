@@ -62,6 +62,24 @@ class TestAttentionGraphHelpers(TestBase):
         self.assertFalse(requires_contiguous_pa_kv_cache(SimpleNamespace(impl=impl), config, padded_spec))
         mock_using_pa.assert_called_once()
 
+    @patch("vllm_ascend.attention.utils.using_paged_attention", return_value=False)
+    def test_w4a16_requires_contiguous_bf16_kv_for_fia(self, mock_using_pa):
+        config = SimpleNamespace(
+            model_config=SimpleNamespace(runner_type="generate"),
+            quant_config=SimpleNamespace(quant_description={"model.layers.0.mlp.experts": "W4A16_MXFP4"}),
+            cache_config=SimpleNamespace(cache_dtype="auto"),
+        )
+        impl = AscendAttentionBackendImpl.__new__(AscendAttentionBackendImpl)
+        impl.sliding_window = None
+        layer = SimpleNamespace(impl=impl)
+        spec = FullAttentionSpec(block_size=8, num_kv_heads=2, head_size=128, dtype=torch.bfloat16)
+
+        self.assertTrue(requires_contiguous_pa_kv_cache(layer, config, spec))
+        mock_using_pa.assert_not_called()
+
+        config.cache_config.cache_dtype = "mxfp8"
+        self.assertFalse(requires_contiguous_pa_kv_cache(layer, config, spec))
+
     def test_paged_attention_allocation_checks_any_configured_shape(self):
         config = SimpleNamespace(
             speculative_config=None,

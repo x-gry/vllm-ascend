@@ -63,6 +63,36 @@ class TestAscendW4A16MXFP4MoEMethod(TestBase):
         self.assertEqual(layer.w2_weight.shape, (8, 256, 128))
         self.assertEqual(layer.w2_weight_scale.shape, (8, 8, 128))
 
+    @patch("vllm_ascend.quantization.nz.torch_npu")
+    @patch("vllm_ascend.quantization.methods.wna16.w4a16_mxfp4.torch_npu")
+    def test_rl_refit_restores_loader_layout_and_reuses_inference_storage(self, mock_torch_npu, mock_nz_npu):
+        mock_nz_npu.npu_format_cast.side_effect = lambda x, *args, **kwargs: x
+        mock_torch_npu.npu_convert_weight_to_int4pack.side_effect = lambda x: x
+
+        layer = nn.Module()
+        tensors = self.scheme.get_weight(2, 32, 64, torch.bfloat16)
+        tensors.update(self.scheme.get_dynamic_quant_param(2, 32, 64, torch.bfloat16))
+        for name, tensor in tensors.items():
+            layer.register_parameter(name, nn.Parameter(torch.zeros_like(tensor), requires_grad=False))
+
+        self.scheme.process_weights_after_loading(layer)
+        pointers = {name: param.data_ptr() for name, param in layer.named_parameters()}
+
+        for packed_byte, value in [(0x22, 1.0), (0x66, 4.0)]:
+            self.scheme.restore_weights_for_rl_loading(layer)
+            for name, param in layer.named_parameters():
+                self.assertEqual(param.shape, tensors[name].shape)
+                self.assertEqual(param.dtype, torch.uint8)
+                param.data.fill_(packed_byte)
+            self.scheme.restore_weights_for_rl_loading(layer)
+            self.scheme.process_weights_after_loading(layer)
+            self.scheme.process_weights_after_loading(layer)
+            self.assertEqual({name: param.data_ptr() for name, param in layer.named_parameters()}, pointers)
+            torch.testing.assert_close(layer.w13_weight, torch.full_like(layer.w13_weight, value))
+            torch.testing.assert_close(layer.w2_weight_scale, torch.full_like(layer.w2_weight_scale, packed_byte))
+
+        self.assertEqual(mock_torch_npu.npu_convert_weight_to_int4pack.call_count, 6)
+
     @patch("vllm_ascend.quantization.methods.wna16.w4a16_mxfp4.torch_npu")
     @patch("vllm_ascend.quantization.methods.wna16.w4a16_mxfp4._EXTRA_CTX")
     def test_apply_full_params(self, mock_ctx, mock_npu):
