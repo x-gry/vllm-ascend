@@ -103,6 +103,22 @@ class AscendUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
 
     def process_weights_after_loading(self, layer):
         super(UnquantizedFusedMoEMethod, self).process_weights_after_loading(layer)
+        # [A6 fix] RL online weight updates re-trigger this hook after the
+        # params are already in the transposed runtime layout ([E, H, 2I] /
+        # [E, I, H], set by the first call below). Unconditionally
+        # transposing again would flip them back to the checkpoint layout
+        # ([E, 2I, H]) and break npu_grouped_matmul (K-dim mismatch).
+        # Detect the runtime layout and make this hook idempotent.
+        _w13 = getattr(layer, "w13_weight", None)
+        _hidden = getattr(layer, "hidden_size", None)
+        if (
+            _w13 is not None
+            and _w13.ndim == 3
+            and _hidden is not None
+            and _w13.shape[1] == _hidden
+            and _w13.shape[2] != _hidden
+        ):
+            return
 
         # Keep expert-aware loaders attached for later online weight updates.
         w13_data = self._maybe_pad_weight(layer.w13_weight.data).transpose(1, 2).contiguous()
