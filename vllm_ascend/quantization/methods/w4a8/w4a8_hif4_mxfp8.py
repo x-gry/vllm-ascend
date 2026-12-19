@@ -477,8 +477,12 @@ class AscendW4A8HIF4MXFP8DynamicFusedMoEMethod(AscendMoEScheme):
             # transposed strides remain part of the operator contract.
             return weight.transpose(1, 2), weight_scale.transpose(1, 2).unsqueeze(-1)
 
-        layer.w13_weight.data, layer.w13_weight_scale.data = prepare(layer.w13_weight.data, layer.w13_weight_scale.data)
-        layer.w2_weight.data, layer.w2_weight_scale.data = prepare(layer.w2_weight.data, layer.w2_weight_scale.data)
+        # Publish both projections together. A failed second NZ conversion must
+        # leave a retryable checkpoint layout, including the first projection.
+        w13, s13 = prepare(layer.w13_weight.data, layer.w13_weight_scale.data)
+        w2, s2 = prepare(layer.w2_weight.data, layer.w2_weight_scale.data)
+        layer.w13_weight.data, layer.w13_weight_scale.data = w13, s13
+        layer.w2_weight.data, layer.w2_weight_scale.data = w2, s2
         setattr(layer, HIFP4_TRANSFORMED_ATTR, True)
 
     def restore_weights_for_rl_loading(self, layer):
