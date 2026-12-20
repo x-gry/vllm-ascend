@@ -137,12 +137,21 @@ class AscendW4A8MXFPDynamicLinearMethod(AscendLinearScheme):
                 "weight": tuple(layer.weight.data.shape),
                 "weight_scale": tuple(layer.weight_scale.data.shape),
             }
-        layer.weight.data = torch_npu.npu_format_cast(
-            layer.weight.data,
-            ACL_FORMAT_FRACTAL_NZ,
-            customize_dtype=torch.float8_e4m3fn,
-            input_dtype=torch_npu.float4_e2m1fn_x2,
-        )
+        if get_ascend_device_type() == AscendDeviceType.A6:
+            # Bare uint8 NZ cast: the customize_dtype/input_dtype hints make the
+            # packed FP4 weight look 8-bit and produce FRACTAL_NZ_C0_32, which
+            # aclnnQuantMatmulWeightNz rejects on A6 ("the format of x2 must be
+            # FRACTAL_NZ"). Cast the packed byte payload instead.
+            layer.weight.data = torch_npu.npu_format_cast(
+                layer.weight.data.view(torch.uint8), ACL_FORMAT_FRACTAL_NZ
+            )
+        else:
+            layer.weight.data = torch_npu.npu_format_cast(
+                layer.weight.data,
+                ACL_FORMAT_FRACTAL_NZ,
+                customize_dtype=torch.float8_e4m3fn,
+                input_dtype=torch_npu.float4_e2m1fn_x2,
+            )
         layer.weight.data = layer.weight.data.transpose(-1, -2)
         n, k = layer.weight_scale.shape
         layer.weight_scale.data = layer.weight_scale.data.reshape(n, k // 2, 2).transpose(-3, -2)
